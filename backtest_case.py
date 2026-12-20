@@ -45,6 +45,7 @@ def inspect_target_date(symbol, target_date):
 
 if __name__ == "__main__":
     # 对比验证你的三个经典案例
-    inspect_target_date("000100", "2026-11-16")  # TCL科技
-    inspect_target_date("002984", "2026-11-25")  # 森麒麟
-    inspect_target_date("600415", "2026-07-17")  # 小商品城
+    #inspect_target_date("000100", "2026-11-16")  # TCL科技
+    #inspect_target_date("002984", "2026-11-25")  # 森麒麟
+    #inspect_target_date("600415", "2026-07-17")  # 小商品城
+    inspect_target_date("002539", "2026-07-21")
