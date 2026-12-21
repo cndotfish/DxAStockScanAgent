@@ -6,17 +6,18 @@ import akshare as ak
 import numpy as np
 import pandas as pd
 from tqdm import tqdm
+from stock_patterns import check_core_buy_signal
 
 warnings.filterwarnings("ignore")
 
 # ==================== 参数配置区 ====================
-AS_OF_DATE = None                # 设为 None 为正常模式；回测指定日期填 "YYYYMMDD"，如 "20260721"
+AS_OF_DATE = None   #"20250703"                # 设为 None 为正常模式；回测指定日期填 "YYYYMMDD"，如 "20260721"
 RUN_MODE = "auto"                # 运行模式: "auto"(自动识别) | "intraday"(强制盘中) | "post"(强制盘后)
 REQUEST_SLEEP = 0.20             # 接口请求间隔（秒）
 TEST_LIMIT = None                # 设为 None 扫描全市场（如需调试可改为 100）
 CACHE_DIR = "kline_cache"        # 本地日线缓存目录
 BACKTEST_OUT_DIR = "backtest_outputs"  # 回测结果独立导出目录
-HISTORY_DAYS = 550               # 历史数据保留/首次拉取天数（约1.5年）
+HISTORY_DAYS = 1200             # 历史数据保留/首次拉取天数（约1.5年）
 INCREMENTAL_OVERLAP_DAYS = 10    # 增量更新回溯重叠天数（用于校验前复权除权除息变化）
 # ====================================================
 
@@ -333,142 +334,6 @@ def fetch_qfq_daily_with_cache(
         .reset_index()
     )
     return df_work, df_w, df_m, did_request
-
-
-def check_monthly_and_weekly(df_w, df_m):
-    """
-    模型一/模型二大周期底部确认条件（月线分位<=40% + 近3月振幅<=30% + 月线近2月不破前第3月低 + 周线近2周不破前4周低）：
-    返回 (is_passed, info_str)
-    """
-    if len(df_m) < 6 or len(df_w) < 8:
-        return False, ""
-
-    lookback_m = df_m.iloc[-12:] if len(df_m) >= 12 else df_m
-    m_high, m_low = lookback_m["high"].max(), lookback_m["low"].min()
-    if m_high == m_low:
-        return False, ""
-    pos_ratio = (df_m.iloc[-1]["close"] - m_low) / (m_high - m_low)
-    if pos_ratio > 0.40:
-        return False, ""
-
-    m_t0, m_t1, m_t2 = df_m.iloc[-1], df_m.iloc[-2], df_m.iloc[-3]
-    recent_3m_closes = df_m.iloc[-3:]["close"]
-    m_amp = (recent_3m_closes.max() - recent_3m_closes.min()) / recent_3m_closes.min()
-    if m_amp > 0.30 or min(m_t0["low"], m_t1["low"]) < m_t2["low"]:
-        return False, ""
-
-    if df_w.iloc[-2:]["low"].min() < df_w.iloc[-6:-2]["low"].min():
-        return False, ""
-
-    return True, f"月线分位:{pos_ratio:.1%}, 近3月振幅:{m_amp:.1%}"
-
-
-def check_model3_htf(df_w, df_m):
-    """
-    模型三专用大周期条件：
-    仅保留月线近12个月高低点分位 <= 40%，去掉周线近2周不破前4周低点及月线振幅/止跌限制。
-    返回 (is_passed, info_str)
-    """
-    if df_m is None or len(df_m) < 1:
-        return False, ""
-
-    lookback_m = df_m.iloc[-12:] if len(df_m) >= 12 else df_m
-    m_high, m_low = lookback_m["high"].max(), lookback_m["low"].min()
-    if m_high == m_low:
-        return False, ""
-
-    pos_ratio = (df_m.iloc[-1]["close"] - m_low) / (m_high - m_low)
-    if pos_ratio > 0.40:
-        return False, ""
-
-    return True, f"月线分位:{pos_ratio:.1%}"
-
-
-def check_core_buy_signal(df_d, df_w, df_m):
-    """
-    核心买点模型（三大实战模型并联，各自在模型内部包含大周期月/周线条件）：
-- 模型一：单阳点火_次日缩量低吸（TCL/小商品城型 - 趋势启动初段 + 大周期共振）
-- 模型二：倍量大阳_两日缩量回踩（森麒麟型 - 强势突破洗盘 + 大周期共振）
-- 模型三：超跌底部_放量首站MA5（云图控股型 - 月线分位<=40% + 日线超跌首站MA5）
-    """
-    df = df_d.iloc[-40:].reset_index(drop=True)
-    if len(df) < 25:
-        return None, ""
-
-    t0 = df.iloc[-1]  # 今天（买点日）
-    t1 = df.iloc[-2]  # 昨天
-    t2 = df.iloc[-3]  # 前天
-    recent_low = df.iloc[-20:-2]["low"].min()
-
-    # =========================================================================
-    # 模型 1：单阳点火_次日缩量低吸（大周期共振 + 趋势均线/MACD + 昨日点火今日缩量回踩）
-    # =========================================================================
-    htf1_ok, htf1_info = check_monthly_and_weekly(df_w, df_m)
-    vol_ma5_t1 = df.iloc[-7:-2]["amount"].mean()
-    m1_cond = (
-        htf1_ok
-        and (t0["close"] >= t0["MA5"] * 0.995)
-        and (t0["MA5"] > t0["MA20"])
-        and (t0["MACD"] > 0 and t0["DIF"] < 0.15 and t0["DIF"] > t1["DIF"])
-        and (-3.2 <= t0["pct_chg"] <= 1.5)
-        and (t1["pct_chg"] >= 2.2)
-        and (t1["amount"] >= vol_ma5_t1 * 1.45)
-        and (t0["amount"] < t1["amount"] * 0.95)
-        and (t0["close"] >= (t1["open"] + t1["close"]) / 2)
-        and (t0["low"] > recent_low)
-    )
-    if m1_cond:
-        return "单阳点火_次日缩量低吸(TCL/小商品城型)", htf1_info
-
-    # =========================================================================
-    # 模型 2：倍量大阳_两日缩量回踩（大周期共振 + 趋势均线/MACD + 前天倍量阳线两日缩量）
-    # =========================================================================
-    htf2_ok, htf2_info = check_monthly_and_weekly(df_w, df_m)
-    vol_ma5_t2 = df.iloc[-8:-3]["amount"].mean()
-    m2_cond = (
-        htf2_ok
-        and (t0["close"] >= t0["MA5"] * 0.995)
-        and (t0["MA5"] > t0["MA20"])
-        and (t0["MACD"] > 0 and t0["DIF"] < 0.15 and t0["DIF"] > t1["DIF"])
-        and (-3.2 <= t0["pct_chg"] <= 1.5)
-        and (t2["pct_chg"] >= 4.0)
-        and (t2["amount"] >= vol_ma5_t2 * 1.7)
-        and (-3.0 <= t1["pct_chg"] <= 0.5)
-        and (t1["amount"] < t2["amount"] * 0.70)
-        and (-3.0 <= t0["pct_chg"] <= 0.5)
-        and (t0["amount"] < t1["amount"] * 0.95)
-        and (t0["close"] >= (t2["open"] + t2["close"]) / 2)
-        and (t0["low"] > recent_low)
-    )
-    if m2_cond:
-        return "倍量大阳_两日缩量回踩(森麒麟型)", htf2_info
-
-    # =========================================================================
-    # 模型 3：超跌底部_放量首站MA5（月线分位<=40% + 深水超跌 + 放量首站MA5 + MACD/KDJ）
-    # =========================================================================
-    htf3_ok, htf3_info = check_model3_htf(df_w, df_m)
-    vol_ma5_t0 = df.iloc[-6:-1]["amount"].mean()
-    m3_cond = (
-        htf3_ok
-        and (t0["MA5"] < t0["MA20"])
-        and (t0["close"] <= t0["MA20"] * 0.96)
-        and (t1["close"] <= t1["MA5"])
-        and (t0["close"] > t0["MA5"])
-        and (1.5 <= t0["pct_chg"] <= 5.0)
-        and (t1["pct_chg"] > -1.0)
-        and (t0["amount"] > t1["amount"] > t2["amount"])
-        and (t0["amount"] >= vol_ma5_t0 * 1.2)
-        and (t0["DIF"] < -0.10)
-        and (t0["DIF"] > t1["DIF"])
-        and (t0["MACD"] > t1["MACD"] > t2["MACD"])
-        and (t0["K"] < 35)
-        and (t0["J"] > t0["K"] > t0["D"])
-        and (t1["J"] <= t1["D"] + 2.0)
-    )
-    if m3_cond:
-        return "超跌底部_放量首站MA5(云图控股型)", htf3_info
-
-    return None, ""
 
 
 def build_output_filepath(target_date, is_intraday, is_backtest):
