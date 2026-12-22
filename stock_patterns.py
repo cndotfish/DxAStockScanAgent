@@ -251,9 +251,10 @@ PATTERN_MODELS = [
 
 # ==================== 统一入口 ====================
 
-def check_core_buy_signal(df_d, df_w, df_m):
+def check_core_buy_signal(df_d, df_w, df_m, models=None):
     """
     核心买点模型总入口（四大实战模型并联，各自在模型内部包含大周期月/周线条件）。
+    可选 models 参数只跑指定子集（如 models=[model_uptrend_pullback]）。
     返回 (pattern_name, htf_info)；未命中返回 (None, "")。
     """
     df = df_d.iloc[-90:].reset_index(drop=True)
@@ -265,7 +266,8 @@ def check_core_buy_signal(df_d, df_w, df_m):
     t2 = df.iloc[-3]  # 前天
     recent_low = df.iloc[-20:-2]["low"].min()
 
-    for model_fn in PATTERN_MODELS:
+    model_list = PATTERN_MODELS if models is None else models
+    for model_fn in model_list:
         pattern_name, htf_info = model_fn(df, df_w, df_m, t0, t1, t2, recent_low)
         if pattern_name:
             return pattern_name, htf_info

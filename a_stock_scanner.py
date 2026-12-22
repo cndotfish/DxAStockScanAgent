@@ -58,7 +58,7 @@ def get_market_status(as_of_date=None, run_mode="auto"):
     # 获取交易日历
     valid_dates = []
     try:
-        df_cal = ak.tool_trade_date_hist_sina()
+        df_cal = ak.calendar_trade_date_hist_sina()
         cal_dates = sorted(pd.to_datetime(df_cal["trade_date"]).dt.strftime("%Y%m%d").tolist())
         valid_dates = [d for d in cal_dates if d <= today_str]
     except Exception:
