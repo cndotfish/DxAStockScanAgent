@@ -171,6 +171,9 @@ def calc_indicators(df):
     df["MA5"] = df["close"].rolling(5).mean()
     df["MA10"] = df["close"].rolling(10).mean()
     df["MA20"] = df["close"].rolling(20).mean()
+    df["MA60"] = df["close"].rolling(60).mean()
+    df["MA120"] = df["close"].rolling(120).mean()
+    df["MA180"] = df["close"].rolling(180).mean()
 
     ema12 = df["close"].ewm(span=12, adjust=False).mean()
     ema26 = df["close"].ewm(span=26, adjust=False).mean()

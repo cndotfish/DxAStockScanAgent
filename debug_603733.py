@@ -41,17 +41,25 @@ if df_d is None:
 print(f"日线根数={len(df_d)}, 范围 {df_d['date'].min().date()} ~ {df_d['date'].max().date()}")
 print(f"周线根数={len(df_w)}, 月线根数={len(df_m)}")
 
-# 2. 打印买点日附近日线
-print("\n=== 2025-06-24 ~ 2025-07-03 日线 ===")
-cols = ["date","open","close","high","low","amount","pct_chg","MA5","MA10","MA20","DIF","DEA","MACD","K","D","J"]
-show = df_d[(df_d["date"] >= "2025-06-24") & (df_d["date"] <= "2025-07-03")]
+# 补充计算 MA60/MA120/MA180（如果 calc_indicators 还没加）
+for w in [60, 120, 180]:
+    col = f"MA{w}"
+    if col not in df_d.columns:
+        df_d[col] = df_d["close"].rolling(w).mean()
+
+# 2. 打印 6/18 ~ 7/3 日线（含 6/23 单针探底）
+print("\n=== 2025-06-18 ~ 2025-07-03 日线 ===")
+cols = ["date","open","close","high","low","amount","pct_chg",
+        "MA5","MA10","MA20","MA60","MA120","MA180",
+        "DIF","DEA","MACD","K","D","J"]
+show = df_d[(df_d["date"] >= "2025-06-18") & (df_d["date"] <= "2025-07-03")]
 print(show[cols].to_string(index=False))
 
-# 3. 逐条件诊断模型四
-print("\n=== 模型四逐条件诊断 ===")
-df = df_d.iloc[-40:].reset_index(drop=True)
-if len(df) < 25:
-    print(f"日线不足25根: {len(df)}")
+# 3. 逐条件诊断模型四（窗口 90 日）
+print("\n=== 模型四逐条件诊断（90日窗口） ===")
+df = df_d.iloc[-90:].reset_index(drop=True)
+if len(df) < 60:
+    print(f"日线不足60根: {len(df)}")
     raise SystemExit
 
 t0, t1, t2 = df.iloc[-1], df.iloc[-2], df.iloc[-3]
@@ -65,10 +73,47 @@ else:
     m_12ago = df_m.iloc[-12]["close"]
     print(f"[1] 月线上升: now={m_now:.2f}, 12月前={m_12ago:.2f}, 比值={m_now/m_12ago:.3f} (需>1.02) -> {'PASS' if m_now>m_12ago*1.02 else 'FAIL'}")
 
-# 条件2：日线回调 8%-20%
-recent_high = df.iloc[-20:-1]["high"].max()
+# 条件2：近90日高点回撤 8%-25%
+lookback = df.iloc[-90:-1] if len(df) >= 90 else df.iloc[:-1]
+recent_high = lookback["high"].max()
+recent_high_date = lookback.loc[lookback["high"].idxmax(), "date"]
 drawdown = (recent_high - t0["close"]) / recent_high
-print(f"[2] 回调幅度: 20日高点={recent_high:.2f}, t0收盘={t0['close']:.2f}, 回撤={drawdown:.2%} (需8%-20%) -> {'PASS' if 0.08<=drawdown<=0.20 else 'FAIL'}")
+print(f"[2] 回调幅度: 90日高点={recent_high:.2f}({recent_high_date.date()}), t0收盘={t0['close']:.2f}, 回撤={drawdown:.2%} (需8%-25%) -> {'PASS' if 0.08<=drawdown<=0.25 else 'FAIL'}")
+
+# 条件2.5：单针探底
+# 在窗口最低价 2% 以内的候选 K 线中，从后往前找满足"阳线 + 下影>=实体*1.5"的
+window_low = lookback["low"].min()
+candidates = lookback[lookback["low"] <= window_low * 1.02].copy()
+candidates["lower_shadow"] = candidates.apply(
+    lambda r: min(r["open"], r["close"]) - r["low"], axis=1
+)
+candidates["body"] = candidates.apply(
+    lambda r: abs(r["close"] - r["open"]), axis=1
+)
+candidates["is_yang"] = candidates["close"] > candidates["open"]
+candidates["shadow_ok"] = (candidates["body"] > 0) & (candidates["lower_shadow"] >= candidates["body"] * 1.5)
+candidates["valid"] = candidates["is_yang"] & candidates["shadow_ok"]
+
+print(f"[2.5] 窗口最低价={window_low:.2f}, 2%以内候选数={len(candidates)}")
+for _, r in candidates.iterrows():
+    ratio = r["lower_shadow"] / r["body"] if r["body"] > 0 else float("inf")
+    print(f"    候选 {r['date'].date()}: low={r['low']:.2f}, open={r['open']:.2f}, close={r['close']:.2f}, 阳线={r['is_yang']}, 下影={r['lower_shadow']:.2f}, 实体={r['body']:.2f}, 影/体={ratio:.2f}, 有效={r['valid']}")
+
+valid_probes = candidates[candidates["valid"]].sort_values("date", ascending=False)
+if valid_probes.empty:
+    print(f"[2.5] 单针探底 -> FAIL（2%以内无有效单针探底阳线）")
+    probe = None
+else:
+    probe = valid_probes.iloc[0]  # 取最近的一根有效单针探底
+    probe_date = probe["date"].date()
+    ratio = probe["lower_shadow"] / probe["body"] if probe["body"] > 0 else float("inf")
+    print(f"[2.5] 单针探底: 选中={probe_date}, low={probe['low']:.2f}, open={probe['open']:.2f}, close={probe['close']:.2f}, 阳线={probe['is_yang']}, 下影={probe['lower_shadow']:.2f}, 实体={probe['body']:.2f}, 影/体={ratio:.2f} (需>=1.5) -> PASS")
+    ma180_at_probe = probe.get("MA180", None)
+    if ma180_at_probe is not None and pd.notna(ma180_at_probe):
+        ma180_ok = probe["low"] >= ma180_at_probe * 0.90
+        print(f"      距MA180: 探底low={probe['low']:.2f}, MA180={ma180_at_probe:.2f}, low/MA180={probe['low']/ma180_at_probe:.3f} (需>=0.90) -> {'PASS' if ma180_ok else 'FAIL'}")
+    else:
+        print(f"      MA180 不可用（探底日MA180为NaN）")
 
 # 条件3：均线收敛
 ma_spread_1 = abs(t0["MA5"] - t0["MA10"]) / t0["MA10"]
@@ -109,6 +154,9 @@ if ignition is not None:
     print(f"    t0低点={t0['low']:.2f} vs 点火前低={prev_low:.2f} (需>) -> {'PASS' if t0['low']>prev_low else 'FAIL'}")
 print(f"    t0收盘={t0['close']:.2f} vs MA5*0.995={t0['MA5']*0.995:.2f} (需>=) -> {'PASS' if t0['close']>=t0['MA5']*0.995 else 'FAIL'}")
 
-# 4. 总入口结果
-pattern, info = check_core_buy_signal(df_d, df_w, df_m)
-print(f"\n=== check_core_buy_signal 结果: pattern={pattern}, info={info} ===")
+# 4. 总入口结果（当前 stock_patterns 还是旧版，这里仅作参考）
+try:
+    pattern, info = check_core_buy_signal(df_d, df_w, df_m)
+    print(f"\n=== check_core_buy_signal 结果: pattern={pattern}, info={info} ===")
+except TypeError as e:
+    print(f"\n=== check_core_buy_signal 调用签名不匹配（旧版未改）: {e} ===")

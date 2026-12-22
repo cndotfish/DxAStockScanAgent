@@ -4,6 +4,7 @@
 所有与"买点模型"相关的条件判断都集中在这里，
 修改选股策略时只需改这个文件，不影响主流程代码。
 """
+import pandas as pd
 
 
 # ==================== 大周期条件 ====================
@@ -58,7 +59,7 @@ def check_model3_htf(df_w, df_m):
     return True, f"月线分位:{pos_ratio:.1%}"
 
 
-# ==================== 三大买点模型 ====================
+# ==================== 四大买点模型 ====================
 
 def model_single_yang(df, df_w, df_m, t0, t1, t2, recent_low):
     """
@@ -138,39 +139,67 @@ def model_oversold_ma5(df, df_w, df_m, t0, t1, t2, recent_low):
     if cond:
         return "超跌底部_放量首站MA5(云图控股型)", htf_info
     return None, ""
-    
+
+
 def model_uptrend_pullback(df, df_w, df_m, t0, t1, t2, recent_low):
     """
-    模型四：上升趋势回调_均线收敛_放量阳线后缩量（仙鹤股份型）
-    大周期上升趋势 + 日线回调 + 均线收敛 + 放量阳线点火 + 缩量回调末端买点
+    模型四：上升趋势回调_单针探底_均线收敛_放量启动（仙鹤股份型）
+    大周期上升趋势 + 中长周期回调 + 单针探底 + 均线收敛 + 放量阳线点火 + 缩量回调末端买点
     """
-    # 1. 大周期：上升趋势（月线收盘高于12个月前，或月线MA5>MA10）
+    # 1. 大周期：上升趋势（月线收盘高于12个月前）
     if len(df_m) < 12:
         return None, ""
     m_now = df_m.iloc[-1]["close"]
     m_12ago = df_m.iloc[-12]["close"]
-    if m_now <= m_12ago * 1.02:  # 至少2%以上涨幅确认上升趋势
+    if m_now <= m_12ago * 1.02:
         return None, ""
     htf_info = f"月线上升:{((m_now/m_12ago)-1):.1%}"
 
-    # 2. 日线回调：最近20日高点回落8%-20%
-    recent_high = df.iloc[-20:-1]["high"].max()
+    # 2. 中长周期回调：近90日高点回撤 8%-25%
+    lookback = df.iloc[-90:-1] if len(df) >= 90 else df.iloc[:-1]
+    recent_high = lookback["high"].max()
     drawdown = (recent_high - t0["close"]) / recent_high
-    if not (0.08 <= drawdown <= 0.20):
+    if not (0.08 <= drawdown <= 0.25):
         return None, ""
+
+    # 2.5 单针探底：窗口最低价 2% 以内，找最近一根"阳线 + 下影>=实体*1.5"
+    window_low = lookback["low"].min()
+    candidates = lookback[lookback["low"] <= window_low * 1.02].copy()
+    candidates["lower_shadow"] = candidates.apply(
+        lambda r: min(r["open"], r["close"]) - r["low"], axis=1
+    )
+    candidates["body"] = candidates.apply(
+        lambda r: abs(r["close"] - r["open"]), axis=1
+    )
+    candidates["is_yang"] = candidates["close"] > candidates["open"]
+    candidates["valid"] = (
+        candidates["is_yang"]
+        & (candidates["body"] > 0)
+        & (candidates["lower_shadow"] >= candidates["body"] * 1.5)
+    )
+    valid_probes = candidates[candidates["valid"]].sort_values("date", ascending=False)
+    if valid_probes.empty:
+        return None, ""
+    probe = valid_probes.iloc[0]
+
+    # 2.6 距 MA180 10% 以内（用探底日当天的 MA180）
+    ma180_at_probe = probe.get("MA180", None)
+    if ma180_at_probe is not None and pd.notna(ma180_at_probe):
+        if probe["low"] < ma180_at_probe * 0.90:
+            return None, ""
 
     # 3. 均线收敛：MA5/10/20三线粘合
     ma_spread_1 = abs(t0["MA5"] - t0["MA10"]) / t0["MA10"]
     ma_spread_2 = abs(t0["MA10"] - t0["MA20"]) / t0["MA20"]
     if ma_spread_1 > 0.02 or ma_spread_2 > 0.02:
         return None, ""
-    # MA20走平或微升
     ma20_5ago = df.iloc[-6]["MA20"]
     if t0["MA20"] < ma20_5ago * 0.99:
         return None, ""
 
     # 4. 寻找点火阳线（t-3 或 t-4）
     ignition = None
+    ignition_idx = None
     for offset in [3, 4]:
         cand = df.iloc[-offset]
         vol_ma5_before = df.iloc[-offset-5:-offset]["amount"].mean()
@@ -194,24 +223,24 @@ def model_uptrend_pullback(df, df_w, df_m, t0, t1, t2, recent_low):
     # 6. t0 企稳确认
     if not (-1.5 <= t0["pct_chg"] <= 1.0):
         return None, ""
-    if t0["close"] < ignition["open"]:  # 不破点火阳线实体下沿
+    if t0["close"] < ignition["open"]:
         return None, ""
-    if t0["low"] <= df.iloc[ignition_idx-1]["low"]:  # 不破前低
+    if t0["low"] <= df.iloc[ignition_idx-1]["low"]:
         return None, ""
     if t0["close"] < t0["MA5"] * 0.995:
         return None, ""
 
-    return "上升趋势回调_均线收敛_放量阳线后缩量(仙鹤股份型)", htf_info
+    return "上升趋势回调_单针探底_均线收敛_放量启动(仙鹤股份型)", htf_info
 
 
 # ==================== 模型注册表 ====================
 
 # 新增/删除/重排模型只需修改这个列表即可
 PATTERN_MODELS = [
-    model_single_yang,   # 模型一
-    model_double_volume, # 模型二
-    model_oversold_ma5,  # 模型三
-    model_uptrend_pullback,
+    model_single_yang,    # 模型一
+    model_double_volume,  # 模型二
+    model_oversold_ma5,   # 模型三
+    model_uptrend_pullback,  # 模型四
 ]
 
 
@@ -219,10 +248,10 @@ PATTERN_MODELS = [
 
 def check_core_buy_signal(df_d, df_w, df_m):
     """
-    核心买点模型总入口（三大实战模型并联，各自在模型内部包含大周期月/周线条件）。
+    核心买点模型总入口（四大实战模型并联，各自在模型内部包含大周期月/周线条件）。
     返回 (pattern_name, htf_info)；未命中返回 (None, "")。
     """
-    df = df_d.iloc[-40:].reset_index(drop=True)
+    df = df_d.iloc[-90:].reset_index(drop=True)
     if len(df) < 25:
         return None, ""
 
