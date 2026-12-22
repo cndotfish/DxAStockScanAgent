@@ -4,7 +4,335 @@
 所有与"买点模型"相关的条件判断都集中在这里，
 修改选股策略时只需改这个文件，不影响主流程代码。
 """
+import numpy as np
 import pandas as pd
+
+
+# ==================== 模型四大周期配置 ====================
+# 阈值集中在此，便于回测时做消融和调参。
+MODEL4_HTF_CONFIG = {
+    "min_month_bars": 20,       # 月线至少20根（MA20）
+    "min_week_bars": 60,        # 周线至少60根（MA60）
+    "monthly_dd_min": -0.25,    # 距12个月高点回撤不超过25%
+    "monthly_pos_min": 0.50,    # 12个月区间分位不低于50%
+    "use_monthly_dd": True,
+    "use_week_dif_pos": True,
+    "use_week_kdj_cross": False,  # 可选：周线KDJ低位金叉
+    "use_low_hold": False,        # 可选：回调低点不破前低
+}
+
+
+def calc_htf_indicators(df):
+    """对周线/月线计算 MA5/10/20/30/60、MACD、KDJ（全部只向后看，无未来函数）。"""
+    if df is None or df.empty:
+        return df
+    df = df.copy().reset_index(drop=True)
+    for n in (5, 10, 20, 30, 60):
+        df[f"MA{n}"] = df["close"].rolling(n).mean()
+
+    ema12 = df["close"].ewm(span=12, adjust=False).mean()
+    ema26 = df["close"].ewm(span=26, adjust=False).mean()
+    df["DIF"] = ema12 - ema26
+    df["DEA"] = df["DIF"].ewm(span=9, adjust=False).mean()
+    df["MACD"] = (df["DIF"] - df["DEA"]) * 2
+
+    low9 = df["low"].rolling(9).min()
+    high9 = df["high"].rolling(9).max()
+    denom = (high9 - low9).replace(0, pd.NA)
+    rsv = ((df["close"] - low9) / denom * 100).astype(float)
+    df["K"] = rsv.ewm(com=2, adjust=False).mean()
+    df["D"] = df["K"].ewm(com=2, adjust=False).mean()
+    df["J"] = 3 * df["K"] - 2 * df["D"]
+    return df
+
+
+def check_model4_htf(df_w, df_m, config=None):
+    """
+    模型四大周期条件：
+    月线：MA5>MA10>MA20 且 MA10/MA20 上行；收盘不低于 MA20*0.95；
+          12个月分位>=50%、回撤<=25%；DIF>DEA、DIF>0、MACD>0。
+    周线：MA20>MA30>MA60；MA30 较4周前上行；收盘>MA60 且 >=MA30*0.95；
+          MACD 绿柱缩短（当前>上周）；DIF>0；可选 KDJ 低位金叉/低点不破前低。
+    返回 (is_passed, info_str)。
+    """
+    cfg = {**MODEL4_HTF_CONFIG, **(config or {})}
+    if df_m is None or df_w is None:
+        return False, ""
+    if len(df_m) < cfg["min_month_bars"] or len(df_w) < cfg["min_week_bars"]:
+        return False, ""
+
+    m = calc_htf_indicators(df_m)
+    w = calc_htf_indicators(df_w)
+    ml, mp = m.iloc[-1], m.iloc[-2]
+    wl, wp = w.iloc[-1], w.iloc[-2]
+
+    # ---------- 月线趋势 ----------
+    if pd.isna(ml["MA5"]) or pd.isna(ml["MA10"]) or pd.isna(ml["MA20"]):
+        return False, ""
+    if not (ml["MA5"] > ml["MA10"] > ml["MA20"]):
+        return False, ""
+    if not (ml["MA10"] > mp["MA10"] and ml["MA20"] > mp["MA20"]):
+        return False, ""
+    if ml["close"] < ml["MA20"] * 0.95:
+        return False, ""
+
+    # 12个月分位与回撤
+    look12 = m.iloc[-12:]
+    high12, low12 = look12["high"].max(), look12["low"].min()
+    if high12 <= low12:
+        return False, ""
+    pos12 = (ml["close"] - low12) / (high12 - low12)
+    dd12 = ml["close"] / high12 - 1.0
+    if pos12 < cfg["monthly_pos_min"]:
+        return False, ""
+    if cfg["use_monthly_dd"] and dd12 < cfg["monthly_dd_min"]:
+        return False, ""
+
+    # ---------- 月线动能 ----------
+    if not (ml["DIF"] > ml["DEA"] and ml["DIF"] > 0 and ml["MACD"] > 0):
+        return False, ""
+
+    # ---------- 周线中长期趋势 ----------
+    if pd.isna(wl["MA20"]) or pd.isna(wl["MA30"]) or pd.isna(wl["MA60"]):
+        return False, ""
+    if not (wl["MA20"] > wl["MA30"] > wl["MA60"]):
+        return False, ""
+    if not (wl["MA30"] > w.iloc[-5]["MA30"]):
+        return False, ""
+    if wl["close"] <= wl["MA60"]:
+        return False, ""
+    if wl["close"] < wl["MA30"] * 0.95:
+        return False, ""
+
+    # ---------- 周线回调确认 ----------
+    if not (wl["MACD"] > wp["MACD"]):
+        return False, ""
+    if cfg["use_week_dif_pos"] and wl["DIF"] <= 0:
+        return False, ""
+
+    if cfg["use_week_kdj_cross"]:
+        if not (wl["K"] > wl["D"] and wp["K"] <= wp["D"] and wl["K"] < 50):
+            return False, ""
+
+    if cfg["use_low_hold"]:
+        prev_low = w.iloc[-12:-4]["low"].min()
+        recent_low = w.iloc[-4:]["low"].min()
+        if recent_low < prev_low * 0.97:
+            return False, ""
+
+    info = model4_htf_info(pos12, dd12)
+    return True, info
+
+
+def model4_htf_info(pos12, dd12):
+    return (
+        f"月线:MA5>MA10>MA20,DIF>DEA>0,12M分位{pos12:.1%},回撤{dd12:.1%}; "
+        f"周线:MA20>MA30>MA60,MA30上行,绿柱缩短"
+    )
+
+
+# -------- 模型四大周期向量化预计算（供回测快路径使用） --------
+
+def _full_period_bars(df_d, codes):
+    """按周期分组代码聚合完整周/月 K 线（与 resample 口径一致）。"""
+    return (
+        df_d.groupby(codes, sort=True)
+        .agg(
+            open=("open", "first"),
+            high=("high", "max"),
+            low=("low", "min"),
+            close=("close", "last"),
+            amount=("amount", "sum"),
+        )
+        .reset_index(drop=True)
+    )
+
+
+def _ma_partial_arrays(idx, close, full_ind, cs, n):
+    """当前未走完周期+历史完整周期的 MA_n 末值，以及上一完整周期的 MA_n。"""
+    cur = np.full(len(idx), np.nan, dtype=float)
+    mask = idx >= (n - 1)
+    if mask.any():
+        k = idx[mask]
+        cur[mask] = (cs[k] - cs[k - (n - 1)] + close[mask]) / n
+    prev = np.full(len(idx), np.nan, dtype=float)
+    mask_p = idx >= 1
+    if mask_p.any():
+        prev[mask_p] = full_ind[f"MA{n}"].to_numpy(dtype=float)[idx[mask_p] - 1]
+    return cur, prev
+
+
+def _ema_partial_arrays(idx, close, full_ind):
+    """用上一完整周期的 EMA/DEA 递推得到当前未走完周期的 DIF/DEA/MACD。"""
+    c = full_ind["close"].to_numpy(dtype=float)
+    e12_full = pd.Series(c).ewm(span=12, adjust=False).mean().to_numpy(dtype=float)
+    e26_full = pd.Series(c).ewm(span=26, adjust=False).mean().to_numpy(dtype=float)
+    dea_full = full_ind["DEA"].to_numpy(dtype=float)
+    macd_full = full_ind["MACD"].to_numpy(dtype=float)
+
+    has_prev = idx > 0
+    kp = np.maximum(idx - 1, 0)
+    p12, p26 = e12_full[kp], e26_full[kp]
+    e12 = np.where(has_prev, p12 + (2 / 13) * (close - p12), close)
+    e26 = np.where(has_prev, p26 + (2 / 27) * (close - p26), close)
+    dif = e12 - e26
+    pdea = dea_full[kp]
+    dea = np.where(has_prev, pdea + 0.2 * (dif - pdea), dif)
+    macd = 2 * (dif - dea)
+    prev_macd = np.where(has_prev, macd_full[kp], np.nan)
+    return dif, dea, macd, prev_macd
+
+
+def _kdj_partial_arrays(idx, close, part_high, part_low, full_ind):
+    """递推当前未走完周期的 K/D，以及上一完整周期的 K/D。"""
+    fh = full_ind["high"].to_numpy(dtype=float)
+    fl = full_ind["low"].to_numpy(dtype=float)
+    fk = full_ind["K"].to_numpy(dtype=float)
+    fd = full_ind["D"].to_numpy(dtype=float)
+    rmax8 = pd.Series(fh).rolling(8).max().to_numpy(dtype=float)
+    rmin8 = pd.Series(fl).rolling(8).min().to_numpy(dtype=float)
+
+    n = len(idx)
+    has9 = idx >= 8
+    kp = np.maximum(idx - 1, 0)
+    h9 = np.full(n, np.nan, dtype=float)
+    l9 = np.full(n, np.nan, dtype=float)
+    if has9.any():
+        h9[has9] = np.maximum(rmax8[kp[has9]], part_high[has9])
+        l9[has9] = np.minimum(rmin8[kp[has9]], part_low[has9])
+    rsv = np.full(n, np.nan, dtype=float)
+    ok9 = has9 & (h9 > l9)
+    if ok9.any():
+        rsv[ok9] = (close[ok9] - l9[ok9]) / (h9[ok9] - l9[ok9]) * 100.0
+
+    prev_k = np.full(n, np.nan, dtype=float)
+    prev_d = np.full(n, np.nan, dtype=float)
+    hp = idx > 0
+    if hp.any():
+        prev_k[hp] = fk[kp[hp]]
+        prev_d[hp] = fd[kp[hp]]
+    alpha = 1.0 / 3.0
+    k = np.where(hp, prev_k + alpha * (rsv - prev_k), rsv)
+    d = np.where(hp, prev_d + alpha * (k - prev_d), k)
+    return k, d, prev_k, prev_d
+
+
+def precompute_model4_htf(df_d, config=None):
+    """
+    对每根日线预计算"截至该日"的模型四大周期条件结果（O(1) 查表，避免回测重复 resample）。
+    完全等价于用 truncate 后的日线现场重采样周/月线再调用 check_model4_htf；
+    当前未走完的周/月线 K 线及 MA/MACD/KDJ 由上一完整周期递推得到，不含未来数据。
+    返回 dict: {"ok": bool[n], "pos12": float[n], "dd12": float[n]}
+    """
+    cfg = {**MODEL4_HTF_CONFIG, **(config or {})}
+    n = len(df_d)
+    ok = np.zeros(n, dtype=bool)
+    pos_arr = np.full(n, np.nan, dtype=float)
+    dd_arr = np.full(n, np.nan, dtype=float)
+    if n == 0:
+        return {"ok": ok, "pos12": pos_arr, "dd12": dd_arr}
+
+    close = df_d["close"].to_numpy(dtype=float)
+    dt = pd.to_datetime(df_d["date"]).dt
+
+    # ---------- 月线 ----------
+    m_vals = dt.to_period("M").astype(np.int64).to_numpy()
+    _, m_idx = np.unique(m_vals, return_inverse=True)
+    m_idx = m_idx.astype(np.int64)
+    m_full = _full_period_bars(df_d, m_idx)
+    m_ind = calc_htf_indicators(m_full)
+    m_cs = np.concatenate(([0.0], np.cumsum(m_full["close"].to_numpy(dtype=float))))
+
+    m_ma5, _ = _ma_partial_arrays(m_idx, close, m_ind, m_cs, 5)
+    m_ma10, m_ma10_prev = _ma_partial_arrays(m_idx, close, m_ind, m_cs, 10)
+    m_ma20, m_ma20_prev = _ma_partial_arrays(m_idx, close, m_ind, m_cs, 20)
+
+    mg = df_d.groupby(m_idx, sort=False)
+    m_ph = mg["high"].cummax().to_numpy(dtype=float)
+    m_pl = mg["low"].cummin().to_numpy(dtype=float)
+    rmax11 = pd.Series(m_full["high"].to_numpy(dtype=float)).rolling(11).max().to_numpy(dtype=float)
+    rmin11 = pd.Series(m_full["low"].to_numpy(dtype=float)).rolling(11).min().to_numpy(dtype=float)
+    has11 = m_idx >= 11
+    kp_m = np.maximum(m_idx - 1, 0)
+    h12 = np.full(n, np.nan, dtype=float)
+    l12 = np.full(n, np.nan, dtype=float)
+    if has11.any():
+        h12[has11] = np.maximum(rmax11[kp_m[has11]], m_ph[has11])
+        l12[has11] = np.minimum(rmin11[kp_m[has11]], m_pl[has11])
+    pos12 = np.where(h12 > l12, (close - l12) / (h12 - l12), np.nan)
+    dd12 = np.where(h12 > 0, close / h12 - 1.0, np.nan)
+    pos_arr, dd_arr = pos12, dd12
+
+    m_dif, m_dea, m_macd, _ = _ema_partial_arrays(m_idx, close, m_ind)
+    m_valid = m_idx >= (cfg["min_month_bars"] - 1)
+    ok_m = (
+        m_valid
+        & (m_ma5 > m_ma10)
+        & (m_ma10 > m_ma20)
+        & (m_ma10 > m_ma10_prev)
+        & (m_ma20 > m_ma20_prev)
+        & (close >= m_ma20 * 0.95)
+        & (pos12 >= cfg["monthly_pos_min"])
+        & (m_dif > m_dea)
+        & (m_dif > 0)
+        & (m_macd > 0)
+    )
+    if cfg["use_monthly_dd"]:
+        ok_m &= dd12 >= cfg["monthly_dd_min"]
+
+    # ---------- 周线 ----------
+    w_vals = dt.to_period("W-FRI").astype(np.int64).to_numpy()
+    _, w_idx = np.unique(w_vals, return_inverse=True)
+    w_idx = w_idx.astype(np.int64)
+    w_full = _full_period_bars(df_d, w_idx)
+    w_ind = calc_htf_indicators(w_full)
+    w_cs = np.concatenate(([0.0], np.cumsum(w_full["close"].to_numpy(dtype=float))))
+
+    w_ma20, _ = _ma_partial_arrays(w_idx, close, w_ind, w_cs, 20)
+    w_ma30, _ = _ma_partial_arrays(w_idx, close, w_ind, w_cs, 30)
+    w_ma60, _ = _ma_partial_arrays(w_idx, close, w_ind, w_cs, 60)
+    wma30_4ago = np.full(n, np.nan, dtype=float)
+    has4 = w_idx >= 4
+    if has4.any():
+        wma30_4ago[has4] = w_ind["MA30"].to_numpy(dtype=float)[w_idx[has4] - 4]
+
+    wg = df_d.groupby(w_idx, sort=False)
+    w_ph = wg["high"].cummax().to_numpy(dtype=float)
+    w_pl = wg["low"].cummin().to_numpy(dtype=float)
+
+    w_dif, w_dea, w_macd, w_macd_prev = _ema_partial_arrays(w_idx, close, w_ind)
+    w_valid = w_idx >= (cfg["min_week_bars"] - 1)
+    ok_w = (
+        w_valid
+        & (w_ma20 > w_ma30)
+        & (w_ma30 > w_ma60)
+        & (w_ma30 > wma30_4ago)
+        & (close > w_ma60)
+        & (close >= w_ma30 * 0.95)
+        & (w_macd > w_macd_prev)
+    )
+    if cfg["use_week_dif_pos"]:
+        ok_w &= w_dif > 0
+
+    if cfg["use_week_kdj_cross"]:
+        wk, wd, pwk, pwd = _kdj_partial_arrays(w_idx, close, w_ph, w_pl, w_ind)
+        ok_w &= (wk > wd) & (pwk <= pwd) & (wk < 50)
+
+    if cfg["use_low_hold"]:
+        f_low = w_full["low"].to_numpy(dtype=float)
+        rmin3 = pd.Series(f_low).rolling(3).min().to_numpy(dtype=float)
+        rmin8 = pd.Series(f_low).rolling(8).min().to_numpy(dtype=float)
+        has_hold = w_idx >= 11
+        recent = np.full(n, np.nan, dtype=float)
+        prevl = np.full(n, np.nan, dtype=float)
+        if has_hold.any():
+            kp_h = w_idx[has_hold]
+            recent[has_hold] = np.minimum(rmin3[kp_h - 1], w_pl[has_hold])
+            prevl[has_hold] = rmin8[kp_h - 4]
+        ok_w &= has_hold & (recent >= prevl * 0.97)
+
+    ok = ok_m & ok_w
+    return {"ok": ok, "pos12": pos_arr, "dd12": dd_arr}
 
 
 # ==================== 大周期条件 ====================
@@ -141,101 +469,126 @@ def model_oversold_ma5(df, df_w, df_m, t0, t1, t2, recent_low):
     return None, ""
 
 
+MODEL4_PATTERN_NAME = "上升趋势回调_单针探底_均线收敛_放量启动(仙鹤股份型)"
+
+
+def _model4_daily_conditions(df):
+    """模型四除大周期外的日线条件（df 已截取最近<=90根日线）。使用 numpy 避免 pandas 逐行开销。"""
+    n = len(df)
+    if n < 25:
+        return False
+
+    close = df["close"].to_numpy(dtype=float)
+    open_ = df["open"].to_numpy(dtype=float)
+    high = df["high"].to_numpy(dtype=float)
+    low = df["low"].to_numpy(dtype=float)
+    amount = df["amount"].to_numpy(dtype=float)
+    pct = df["pct_chg"].to_numpy(dtype=float)
+    ma5 = df["MA5"].to_numpy(dtype=float)
+    ma10 = df["MA10"].to_numpy(dtype=float)
+    ma20 = df["MA20"].to_numpy(dtype=float)
+    ma180 = df["MA180"].to_numpy(dtype=float) if "MA180" in df.columns else np.full(n, np.nan)
+
+    t0_close, t0_low, t0_pct = close[-1], low[-1], pct[-1]
+    t0_ma5, t0_ma10, t0_ma20 = ma5[-1], ma10[-1], ma20[-1]
+
+    # 2. 中长周期回调：近90日高点回撤 8%-25%
+    lb_start = max(0, n - 90)
+    lb_end = n - 1  # 不含 t0
+    if lb_end <= lb_start:
+        return False
+    seg_high = high[lb_start:lb_end]
+    high_pos = lb_start + int(np.argmax(seg_high))
+    recent_high = float(high[high_pos])
+    if recent_high <= 0:
+        return False
+    drawdown = (recent_high - t0_close) / recent_high
+    if not (0.08 <= drawdown <= 0.25):
+        return False
+
+    # 2.5 单针探底：在本轮回调区间（90日高点之后到 t-1）找最近一根有效探针
+    pb_low = low[high_pos:lb_end]
+    seg_low = float(pb_low.min())
+    cand_off = np.where(pb_low <= seg_low * 1.02)[0]
+    valid_pos = None
+    for off in cand_off[::-1]:  # 从最近往回找
+        i = high_pos + int(off)
+        o, c, l = open_[i], close[i], low[i]
+        lower_shadow = min(o, c) - l
+        body = abs(c - o)
+        if c > o and body > 0 and lower_shadow >= body * 1.5:
+            valid_pos = i
+            break
+    if valid_pos is None:
+        return False
+    ma180_val = ma180[valid_pos]
+    if pd.notna(ma180_val):
+        ratio = low[valid_pos] / ma180_val
+        if not (0.90 <= ratio <= 1.10):
+            return False
+
+    # 3. 均线收敛：MA5/10/20三线粘合
+    if ma10[-1] == 0 or ma20[-1] == 0:
+        return False
+    ma_spread_1 = abs(t0_ma5 - t0_ma10) / t0_ma10
+    ma_spread_2 = abs(t0_ma10 - t0_ma20) / t0_ma20
+    if ma_spread_1 > 0.02 or ma_spread_2 > 0.02:
+        return False
+    if n < 6 or t0_ma20 < ma20[-6] * 0.99:
+        return False
+
+    # 4. 寻找点火阳线（t-3 或 t-4）
+    ignition_idx = None
+    for offset in (3, 4):
+        i = n - offset
+        if i < 5:
+            continue
+        vol_ma5_before = float(amount[i - 5:i].mean())
+        if (pct[i] >= 2.0 and amount[i] >= vol_ma5_before * 1.3
+                and close[i] > ma5[i]):
+            ignition_idx = i
+            break
+    if ignition_idx is None:
+        return False
+
+    # 5. 点火后缩量回调（点火日之后到t0）
+    post_len = n - (ignition_idx + 1)
+    if post_len < 2 or post_len > 4:
+        return False
+    if np.any(amount[ignition_idx + 1:] >= amount[ignition_idx] * 0.85):
+        return False
+
+    # 6. t0 企稳确认
+    if not (-1.5 <= t0_pct <= 1.0):
+        return False
+    if t0_close < open_[ignition_idx]:
+        return False
+    if t0_low <= low[ignition_idx - 1]:
+        return False
+    if t0_close < t0_ma5 * 0.995:
+        return False
+    return True
+
+
 def model_uptrend_pullback(df, df_w, df_m, t0, t1, t2, recent_low):
     """
     模型四：上升趋势回调_单针探底_均线收敛_放量启动（仙鹤股份型）
-    大周期上升趋势 + 中长周期回调 + 单针探底 + 均线收敛 + 放量阳线点火 + 缩量回调末端买点
+    月线多头结构 + 月线动能 + 周线中长期趋势 + 周线回调确认 + 中长周期回调 + 单针探底
+    + 均线收敛 + 放量阳线点火 + 缩量回调末端买点
     """
-    # 1. 大周期：上升趋势（月线收盘高于12个月前）
-    if len(df_m) < 12:
+    # 1. 大周期：月线多头结构/动能 + 周线中长期趋势/回调确认
+    htf_ok, htf_info = check_model4_htf(df_w, df_m)
+    if not htf_ok:
         return None, ""
-    m_now = df_m.iloc[-1]["close"]
-    m_12ago = df_m.iloc[-12]["close"]
-    if m_now <= m_12ago * 1.02:
+    if not _model4_daily_conditions(df):
         return None, ""
-    htf_info = f"月线上升:{((m_now/m_12ago)-1):.1%}"
+    return MODEL4_PATTERN_NAME, htf_info
 
-    # 2. 中长周期回调：近90日高点回撤 8%-25%
-    lookback = df.iloc[-90:-1] if len(df) >= 90 else df.iloc[:-1]
-    recent_high = lookback["high"].max()
-    drawdown = (recent_high - t0["close"]) / recent_high
-    if not (0.08 <= drawdown <= 0.25):
-        return None, ""
 
-    # 2.5 单针探底：在本轮回调区间（90日高点之后）找，而不是整个90日窗口
-    high_pos = lookback["high"].idxmax()
-    pullback_seg = lookback.loc[high_pos:] if high_pos in lookback.index else lookback
-    seg_low = pullback_seg["low"].min()
-    candidates = pullback_seg[pullback_seg["low"] <= seg_low * 1.02].copy()
-    
-    
-    candidates["lower_shadow"] = candidates.apply(
-        lambda r: min(r["open"], r["close"]) - r["low"], axis=1
-    )
-    candidates["body"] = candidates.apply(
-        lambda r: abs(r["close"] - r["open"]), axis=1
-    )
-    candidates["is_yang"] = candidates["close"] > candidates["open"]
-    candidates["valid"] = (
-        candidates["is_yang"]
-        & (candidates["body"] > 0)
-        & (candidates["lower_shadow"] >= candidates["body"] * 1.5)
-    )
-    valid_probes = candidates[candidates["valid"]].sort_values("date", ascending=False)
-    if valid_probes.empty:
-        return None, ""
-    probe = valid_probes.iloc[0]
-
-    # 2.6 距 MA180 10% 以内（区间判断：探底低点在 MA180 的 -10% ~ +10%）
-    ma180_at_probe = probe.get("MA180", None)
-    if ma180_at_probe is not None and pd.notna(ma180_at_probe):
-        ratio = probe["low"] / ma180_at_probe
-        if not (0.90 <= ratio <= 1.10):
-            return None, ""
-
-    # 3. 均线收敛：MA5/10/20三线粘合
-    ma_spread_1 = abs(t0["MA5"] - t0["MA10"]) / t0["MA10"]
-    ma_spread_2 = abs(t0["MA10"] - t0["MA20"]) / t0["MA20"]
-    if ma_spread_1 > 0.02 or ma_spread_2 > 0.02:
-        return None, ""
-    ma20_5ago = df.iloc[-6]["MA20"]
-    if t0["MA20"] < ma20_5ago * 0.99:
-        return None, ""
-
-    # 4. 寻找点火阳线（t-3 或 t-4）
-    ignition = None
-    ignition_idx = None
-    for offset in [3, 4]:
-        cand = df.iloc[-offset]
-        vol_ma5_before = df.iloc[-offset-5:-offset]["amount"].mean()
-        if (cand["pct_chg"] >= 2.0 and
-            cand["amount"] >= vol_ma5_before * 1.3 and
-            cand["close"] > cand["MA5"]):
-            ignition = cand
-            ignition_idx = len(df) - offset
-            break
-    if ignition is None:
-        return None, ""
-
-    # 5. 点火后缩量回调（点火日之后到t0）
-    post_ignition = df.iloc[ignition_idx+1:]
-    if len(post_ignition) < 2 or len(post_ignition) > 4:
-        return None, ""
-    for _, day in post_ignition.iterrows():
-        if day["amount"] >= ignition["amount"] * 0.85:
-            return None, ""
-
-    # 6. t0 企稳确认
-    if not (-1.5 <= t0["pct_chg"] <= 1.0):
-        return None, ""
-    if t0["close"] < ignition["open"]:
-        return None, ""
-    if t0["low"] <= df.iloc[ignition_idx-1]["low"]:
-        return None, ""
-    if t0["close"] < t0["MA5"] * 0.995:
-        return None, ""
-
-    return "上升趋势回调_单针探底_均线收敛_放量启动(仙鹤股份型)", htf_info
+def check_model4_daily_signal(df_90):
+    """只检查模型四的日线条件（大周期由调用方通过预计算结果判断）。
+    df_90 为截至信号日的最近 <=90 根日线。"""
+    return _model4_daily_conditions(df_90)
 
 
 # ==================== 模型注册表 ====================

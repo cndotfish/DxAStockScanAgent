@@ -17,7 +17,7 @@ REQUEST_SLEEP = 0.20             # 接口请求间隔（秒）
 TEST_LIMIT = None                # 设为 None 扫描全市场（如需调试可改为 100）
 CACHE_DIR = "kline_cache"        # 本地日线缓存目录
 BACKTEST_OUT_DIR = "backtest_outputs"  # 回测结果独立导出目录
-HISTORY_DAYS = 1200             # 历史数据保留/首次拉取天数（约1.5年）
+HISTORY_DAYS = 2000             # 历史数据保留/首次拉取天数（约5.5年，满足月线MA20与周线MA60）
 INCREMENTAL_OVERLAP_DAYS = 10    # 增量更新回溯重叠天数（用于校验前复权除权除息变化）
 # ====================================================
 

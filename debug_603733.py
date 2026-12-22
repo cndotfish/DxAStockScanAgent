@@ -1,12 +1,16 @@
 import pandas as pd
 from datetime import datetime, timedelta
 import a_stock_scanner as scanner
-from stock_patterns import check_core_buy_signal
+from stock_patterns import (
+    check_core_buy_signal,
+    check_model4_htf,
+    calc_htf_indicators,
+)
 import os
 
 
-NAME = "湖南黄金"
-SYMBOL = "002155"   # 湖南黄金
+NAME = "仙鹤股份"
+SYMBOL = "603733"   # 仙鹤股份
 TARGET_DATE = "20250703"
 CLOSED_END = "20250703"
 
@@ -66,13 +70,18 @@ if len(df) < 60:
 t0, t1, t2 = df.iloc[-1], df.iloc[-2], df.iloc[-3]
 print(f"t0 日期={t0['date'].date()}, 收盘={t0['close']}")
 
-# 条件1：月线上升趋势
-if len(df_m) < 12:
-    print(f"[1] 月线不足12根: {len(df_m)} -> FAIL")
-else:
-    m_now = df_m.iloc[-1]["close"]
-    m_12ago = df_m.iloc[-12]["close"]
-    print(f"[1] 月线上升: now={m_now:.2f}, 12月前={m_12ago:.2f}, 比值={m_now/m_12ago:.3f} (需>1.02) -> {'PASS' if m_now>m_12ago*1.02 else 'FAIL'}")
+# 条件1：新大周期规则（月线趋势/动能 + 周线趋势/回调确认）
+mw = calc_htf_indicators(df_m)
+ww = calc_htf_indicators(df_w)
+print("\n=== 月线指标（近6根）===")
+mcols = ["date", "close", "MA5", "MA10", "MA20", "DIF", "DEA", "MACD"]
+print(mw.tail(6)[mcols].round(3).to_string(index=False))
+print("\n=== 周线指标（近6根）===")
+wcols = ["date", "close", "MA5", "MA10", "MA20", "MA30", "MA60",
+         "DIF", "DEA", "MACD", "K", "D"]
+print(ww.tail(6)[wcols].round(3).to_string(index=False))
+htf_ok, htf_info = check_model4_htf(df_w, df_m)
+print(f"\n[1] 模型四大周期条件 -> {'PASS' if htf_ok else 'FAIL'}  {htf_info}")
 
 # 条件2：近90日高点回撤 8%-25%
 lookback = df.iloc[-90:-1] if len(df) >= 90 else df.iloc[:-1]

@@ -10,10 +10,9 @@
 3. 入场 = 信号日 D 的次日开盘；出场 = 后续真实K线。
 
 性能优化：
-- StockData 每只股票只重采样一次月线收盘序列（month_closes），缓存成数组；
-- 模型四只用 df_m 的 iloc[-1]/iloc[-12] 两个收盘价，故用缓存的月线收盘数组构造最小 df_m，
-  完全跳过周线/月线重采样（周线对模型四无用）；
-- 用 searchsorted 整数切片替代 boolean 掩码。
+- 用 searchsorted 整数切片替代 boolean 掩码；
+- 模型四同样需要周线/月线完整 OHLC 与指标，统一走按日期截断后的现场重采样路径，
+  避免只缓存月度收盘价导致的未来函数或指标缺失。
 """
 import os
 
@@ -21,28 +20,33 @@ import numpy as np
 import pandas as pd
 from tqdm import tqdm
 
-from stock_patterns import check_core_buy_signal, model_uptrend_pullback
+from stock_patterns import (
+    check_core_buy_signal,
+    model_uptrend_pullback,
+    precompute_model4_htf,
+    check_model4_daily_signal,
+    model4_htf_info,
+    MODEL4_PATTERN_NAME,
+)
 from a_stock_scanner import calc_indicators, CACHE_DIR, BACKTEST_OUT_DIR, ensure_backtest_dir
 
 
 # ==================== 数据层 ====================
 
 class StockData:
-    """单只股票的全量日线 + 预计算缓存（日期数组、月线收盘序列、每月序数）。"""
-    __slots__ = ("symbol", "df", "dates_arr", "month_closes", "month_ordinal_arr", "min_month_ordinal")
+    """单只股票的全量日线与预计算缓存（日期数组、模型四大周期逐日预计算结果）。"""
+    __slots__ = ("symbol", "df", "dates_arr", "htf_ok", "htf_pos12", "htf_dd12")
 
     def __init__(self, symbol, df):
         self.symbol = symbol
         self.df = df
         self.dates_arr = df["date"].values.astype("datetime64[ns]")
-        # 内存缓存（不落盘）：月线收盘序列，每只股票加载时只重采样这一次，之后所有交易日复用。
-        # 模型四只需月线收盘，故仅缓存 close 一列，避免每个 (股票,日期) 都重采样周/月线。
-        m = df.set_index("date")["close"].resample("ME").last().dropna()
-        self.month_closes = m.values.astype(float)
-        # 每行的"月序号"(year*12+month)，用于把某日快速定位到 month_closes 里的下标。
-        dt = df["date"].dt
-        self.month_ordinal_arr = (dt.year * 12 + dt.month).values.astype(np.int64)
-        self.min_month_ordinal = int(self.month_ordinal_arr.min())
+        # 每只股票加载时一次性向量化预计算"截至每个交易日"的模型四大周期结果，
+        # 回测时按 cutoff 查表，避免逐日重复 resample + 指标计算。
+        htf = precompute_model4_htf(df)
+        self.htf_ok = htf["ok"]
+        self.htf_pos12 = htf["pos12"]
+        self.htf_dd12 = htf["dd12"]
 
 
 def load_history(symbol):
@@ -113,27 +117,24 @@ def signal_as_of_full(sd, cutoff):
 
 
 def signal_as_of_model4(sd, cutoff):
-    """模型四快路径：跳过周/月线重采样，直接用缓存的月线收盘数组构造最小 df_m。
-
-    依据：模型四 model_uptrend_pullback 只读 df_m 的两个值——
-        df_m.iloc[-1]["close"]  （当月收盘 = 信号日收盘）
-        df_m.iloc[-12]["close"] （12 个月前那根月线的收盘）
-    且完全不用 df_w，所以无需构造完整月线 OHLC，也无需算周线。
-
-    pos = 信号日所在月份的历史 0 基序号；pos<11 表示不足 12 根月线，等价于模型四内部
-    len(df_m)<12 -> 未命中。m_now = 当月收盘 = 信号日收盘；m_12ago = month_closes[pos-11]
-    = 11 个月前的月线收盘。构造的 df_m_min 只含 close 一列、长度 pos+1>=12，其
-    iloc[-1]/iloc[-12] 取值与真实月线重采样完全一致。
-    """
-    pos = int(sd.month_ordinal_arr[cutoff]) - sd.min_month_ordinal
-    if pos < 11:
+    """模型四回测路径：大周期条件用预计算结果 O(1) 判断（等价于截断后重采样周/月线），
+    命中大周期后再跑日线条件（只需最近90根日线，指标已由全量因果计算得出）。"""
+    if cutoff + 1 < 60 or not sd.htf_ok[cutoff]:
         return None, ""
-    m_now = float(sd.df["close"].iloc[cutoff])
-    if m_now <= float(sd.month_closes[pos - 11]) * 1.02:
+    df_90 = sd.df.iloc[max(0, cutoff - 89): cutoff + 1]
+    if not check_model4_daily_signal(df_90):
+        return None, ""
+    info = model4_htf_info(sd.htf_pos12[cutoff], sd.htf_dd12[cutoff])
+    return MODEL4_PATTERN_NAME, info
+
+
+def signal_as_of_model4_slow(sd, cutoff):
+    """模型四慢速参考路径（完整 resample 周/月线），用于校验快路径一致性。"""
+    if cutoff + 1 < 60:
         return None, ""
     df_d = sd.df.iloc[: cutoff + 1]
-    df_m_min = pd.DataFrame({"close": np.append(sd.month_closes[:pos], m_now)})
-    return check_core_buy_signal(df_d, None, df_m_min, models=[model_uptrend_pullback])
+    df_w, df_m = resample_htf(df_d)
+    return check_core_buy_signal(df_d, df_w, df_m, models=[model_uptrend_pullback])
 
 
 # ==================== 模拟层 ====================
@@ -227,7 +228,8 @@ def evaluate_entry_tpsl(sd, cutoff, tp_pct, sl_pct, max_hold):
 
 def run_backtest(sds, dates, hold_days_list, model_filter=None, progress=True):
     """逐日扫描全市场，命中信号后按固定持有期记录交易。"""
-    # "仙鹤" 即模型四：走 signal_as_of_model4 快路径；否则走全模型全重采样路径。
+    # "仙鹤" 即模型四：走 signal_as_of_model4（只跑模型四但同样完整重采样周/月线）；
+    # 否则走全模型路径。
     use_m4 = bool(model_filter and "仙鹤" in model_filter)
     sig_fn = signal_as_of_model4 if use_m4 else signal_as_of_full
     trades = []
