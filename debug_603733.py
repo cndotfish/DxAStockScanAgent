@@ -4,8 +4,9 @@ import a_stock_scanner as scanner
 from stock_patterns import check_core_buy_signal
 import os
 
-SYMBOL = "603733"
-NAME = "仙鹤股份"
+
+NAME = "湖南黄金"
+SYMBOL = "002155"   # 湖南黄金
 TARGET_DATE = "20250703"
 CLOSED_END = "20250703"
 

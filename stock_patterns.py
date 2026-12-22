@@ -162,9 +162,13 @@ def model_uptrend_pullback(df, df_w, df_m, t0, t1, t2, recent_low):
     if not (0.08 <= drawdown <= 0.25):
         return None, ""
 
-    # 2.5 单针探底：窗口最低价 2% 以内，找最近一根"阳线 + 下影>=实体*1.5"
-    window_low = lookback["low"].min()
-    candidates = lookback[lookback["low"] <= window_low * 1.02].copy()
+    # 2.5 单针探底：在本轮回调区间（90日高点之后）找，而不是整个90日窗口
+    high_pos = lookback["high"].idxmax()
+    pullback_seg = lookback.loc[high_pos:] if high_pos in lookback.index else lookback
+    seg_low = pullback_seg["low"].min()
+    candidates = pullback_seg[pullback_seg["low"] <= seg_low * 1.02].copy()
+    
+    
     candidates["lower_shadow"] = candidates.apply(
         lambda r: min(r["open"], r["close"]) - r["low"], axis=1
     )
@@ -182,10 +186,11 @@ def model_uptrend_pullback(df, df_w, df_m, t0, t1, t2, recent_low):
         return None, ""
     probe = valid_probes.iloc[0]
 
-    # 2.6 距 MA180 10% 以内（用探底日当天的 MA180）
+    # 2.6 距 MA180 10% 以内（区间判断：探底低点在 MA180 的 -10% ~ +10%）
     ma180_at_probe = probe.get("MA180", None)
     if ma180_at_probe is not None and pd.notna(ma180_at_probe):
-        if probe["low"] < ma180_at_probe * 0.90:
+        ratio = probe["low"] / ma180_at_probe
+        if not (0.90 <= ratio <= 1.10):
             return None, ""
 
     # 3. 均线收敛：MA5/10/20三线粘合
