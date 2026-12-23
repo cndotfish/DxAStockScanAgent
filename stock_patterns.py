@@ -335,6 +335,91 @@ def precompute_model4_htf(df_d, config=None):
     return {"ok": ok, "pos12": pos_arr, "dd12": dd_arr}
 
 
+def precompute_model12_htf(df_d):
+    """对每根日线预计算"截至该日"的模型一/二大周期条件（check_monthly_and_weekly），
+    完全等价于用截断后日线现场重采样周/月线再调用 check_monthly_and_weekly，不含未来数据。
+    返回 dict: {"ok": bool[n], "pos": float[n], "amp": float[n]}
+    """
+    n = len(df_d)
+    ok = np.zeros(n, dtype=bool)
+    pos_arr = np.full(n, np.nan, dtype=float)
+    amp_arr = np.full(n, np.nan, dtype=float)
+    if n == 0:
+        return {"ok": ok, "pos": pos_arr, "amp": amp_arr}
+
+    close = df_d["close"].to_numpy(dtype=float)
+    dt = pd.to_datetime(df_d["date"]).dt
+
+    # ---------- 月线 ----------
+    m_vals = dt.to_period("M").astype(np.int64).to_numpy()
+    _, m_idx = np.unique(m_vals, return_inverse=True)
+    m_idx = m_idx.astype(np.int64)
+    m_full = _full_period_bars(df_d, m_idx)
+    m_full_high = m_full["high"].to_numpy(dtype=float)
+    m_full_low = m_full["low"].to_numpy(dtype=float)
+    m_full_close = m_full["close"].to_numpy(dtype=float)
+
+    mg = df_d.groupby(m_idx, sort=False)
+    m_ph = mg["high"].cummax().to_numpy(dtype=float)
+    m_pl = mg["low"].cummin().to_numpy(dtype=float)
+
+    # 最近12个月高低点（含当前未走完月）：11个完整月 + 当前月
+    rmax11 = pd.Series(m_full_high).rolling(11, min_periods=1).max().to_numpy(dtype=float)
+    rmin11 = pd.Series(m_full_low).rolling(11, min_periods=1).min().to_numpy(dtype=float)
+    kp_m = np.maximum(m_idx - 1, 0)
+    h12 = np.where(m_idx >= 1, np.maximum(rmax11[kp_m], m_ph), m_ph)
+    l12 = np.where(m_idx >= 1, np.minimum(rmin11[kp_m], m_pl), m_pl)
+    pos12 = np.where(h12 > l12, (close - l12) / (h12 - l12), np.nan)
+    pos_arr = pos12
+
+    # 近3月振幅：当前月收盘=日线收盘，前两月用完整月收盘
+    has3m = m_idx >= 2
+    c1 = np.full(n, np.nan, dtype=float)
+    c2 = np.full(n, np.nan, dtype=float)
+    if has3m.any():
+        c1[has3m] = m_full_close[kp_m[has3m]]
+        c2[has3m] = m_full_close[np.maximum(kp_m[has3m] - 1, 0)]
+    c_hi = np.maximum(np.maximum(close, c1), c2)
+    c_lo = np.minimum(np.minimum(close, c1), c2)
+    amp = np.where(c_lo > 0, (c_hi - c_lo) / c_lo, np.nan)
+    amp_arr = amp
+
+    # 月线近2月不破前第3月低：min(m_t0.low, m_t1.low) >= m_t2.low
+    t1_low = np.full(n, np.nan, dtype=float)
+    t2_low = np.full(n, np.nan, dtype=float)
+    if has3m.any():
+        t1_low[has3m] = m_full_low[kp_m[has3m]]
+        t2_low[has3m] = m_full_low[np.maximum(kp_m[has3m] - 1, 0)]
+    m_low_ok = np.minimum(m_pl, t1_low) >= t2_low
+
+    # ---------- 周线 ----------
+    w_vals = dt.to_period("W-FRI").astype(np.int64).to_numpy()
+    _, w_idx = np.unique(w_vals, return_inverse=True)
+    w_idx = w_idx.astype(np.int64)
+    w_full = _full_period_bars(df_d, w_idx)
+    w_full_low = w_full["low"].to_numpy(dtype=float)
+
+    wg = df_d.groupby(w_idx, sort=False)
+    w_pl = wg["low"].cummin().to_numpy(dtype=float)
+
+    # 近2周不破前4周低：min(当前周, 上周) >= 前4周最低
+    rmin4w = pd.Series(w_full_low).rolling(4, min_periods=1).min().to_numpy(dtype=float)
+    kp_w = np.maximum(w_idx - 1, 0)
+    prev4 = rmin4w[np.maximum(w_idx - 2, 0)]
+    last2 = np.minimum(w_pl, w_full_low[kp_w])
+    w_ok = last2 >= prev4
+
+    ok = (
+        (m_idx >= 5)
+        & (w_idx >= 7)
+        & (pos12 <= 0.40)
+        & (amp <= 0.30)
+        & m_low_ok
+        & w_ok
+    )
+    return {"ok": ok, "pos": pos_arr, "amp": amp_arr}
+
+
 # ==================== 大周期条件 ====================
 
 def check_monthly_and_weekly(df_w, df_m):
@@ -438,6 +523,65 @@ def model_double_volume(df, df_w, df_m, t0, t1, t2, recent_low):
     if cond:
         return "倍量大阳_两日缩量回踩(森麒麟型)", htf_info
     return None, ""
+
+
+MODEL2_PATTERN_NAME = "倍量大阳_两日缩量回踩(森麒麟型)"
+
+
+def model2_htf_info(pos, amp):
+    return f"月线分位:{pos:.1%}, 近3月振幅:{amp:.1%}"
+
+
+def _model2_daily_conditions(df):
+    """模型二除大周期外的日线条件（df 已截取最近<=90根日线）。"""
+    n = len(df)
+    if n < 20:
+        return False
+
+    close = df["close"].to_numpy(dtype=float)
+    open_ = df["open"].to_numpy(dtype=float)
+    low = df["low"].to_numpy(dtype=float)
+    amount = df["amount"].to_numpy(dtype=float)
+    pct = df["pct_chg"].to_numpy(dtype=float)
+    ma5 = df["MA5"].to_numpy(dtype=float)
+    ma20 = df["MA20"].to_numpy(dtype=float)
+    macd = df["MACD"].to_numpy(dtype=float)
+    dif = df["DIF"].to_numpy(dtype=float)
+
+    t0_close, t0_ma5, t0_ma20 = close[-1], ma5[-1], ma20[-1]
+    t0_macd, t0_dif = macd[-1], dif[-1]
+    t1_dif = dif[-2]
+    t0_pct = pct[-1]
+    t2_pct = pct[-3]
+    t1_pct = pct[-2]
+    t2_amt = amount[-3]
+    t1_amt = amount[-2]
+    t0_amt = amount[-1]
+    t0_low = low[-1]
+    t2_open = open_[-3]
+    t2_close = close[-3]
+    recent_low = low[-20:-2].min()
+    vol_ma5_t2 = amount[-8:-3].mean()
+
+    return (
+        (t0_close >= t0_ma5 * 0.995)
+        and (t0_ma5 > t0_ma20)
+        and (t0_macd > 0 and t0_dif < 0.15 and t0_dif > t1_dif)
+        and (-3.2 <= t0_pct <= 1.5)
+        and (t2_pct >= 4.0)
+        and (t2_amt >= vol_ma5_t2 * 1.7)
+        and (-3.0 <= t1_pct <= 0.5)
+        and (t1_amt < t2_amt * 0.70)
+        and (-3.0 <= t0_pct <= 0.5)
+        and (t0_amt < t1_amt * 0.95)
+        and (t0_close >= (t2_open + t2_close) / 2)
+        and (t0_low > recent_low)
+    )
+
+
+def check_model2_daily_signal(df_90):
+    """只检查模型二的日线条件（大周期由调用方通过预计算结果判断）。"""
+    return _model2_daily_conditions(df_90)
 
 
 def model_oversold_ma5(df, df_w, df_m, t0, t1, t2, recent_low):

@@ -55,6 +55,9 @@ def main():
     parser.add_argument("--limit", type=int, default=None, help="仅扫描前N只（冒烟测试）")
     parser.add_argument("--random", type=int, default=0, help="随机对照样本数")
     parser.add_argument("--seed", type=int, default=0, help="随机种子")
+    parser.add_argument("--market-filter", action="store_true", help="启用市场环境过滤（等权指数趋势 + 市场宽度）")
+    parser.add_argument("--mf-ma", type=int, default=60, help="市场趋势 MA 周期，默认 60")
+    parser.add_argument("--mf-breadth", type=float, default=0.5, help="市场宽度阈值，默认 0.5")
     args = parser.parse_args()
 
     maxholds = [args.maxhold]
@@ -83,8 +86,17 @@ def main():
     print(f"模型: 模型四({model_uptrend_pullback.__name__})")
     print(f"止盈 +{args.tp}% / 止损 -{args.sl}% / 最长持有 {args.maxhold} 交易日")
 
+    market_allow = None
+    if args.market_filter:
+        regime = be.build_market_regime(sds, dates, ma_period=args.mf_ma)
+        market_allow = (regime["close"] > regime["ma"]) & (regime["breadth"] > args.mf_breadth)
+        print(
+            f"市场过滤(趋势MA{args.mf_ma} + 宽度>{args.mf_breadth:.0%}): "
+            f"允许开仓 {int(market_allow.sum())}/{len(dates)} 个交易日"
+        )
+
     trades = be.run_backtest_tpsl(
-        sds, dates, args.tp, args.sl, maxholds, model_filter=MODEL_FILTER
+        sds, dates, args.tp, args.sl, maxholds, model_filter=MODEL_FILTER, market_allow=market_allow
     )
     print(f"\n信号命中交易数: {len(trades)}")
     if trades.empty:
@@ -102,9 +114,10 @@ def main():
 
     be.ensure_backtest_dir()
     tag = f"{dates.min().strftime('%Y%m%d')}_{dates.max().strftime('%Y%m%d')}"
+    mf_tag = "_MF" if args.market_filter else ""
     detail_path = (
         f"{be.BACKTEST_OUT_DIR}/回测明细_模型4_TP{int(args.tp)}_SL{int(args.sl)}"
-        f"_持有{args.maxhold}_{tag}.xlsx"
+        f"_持有{args.maxhold}{mf_tag}_{tag}.xlsx"
     )
     trades.to_excel(detail_path, index=False)
     print(f"\n明细已保存: {detail_path}")
@@ -119,7 +132,7 @@ def main():
         print(be.compare(trades, rnd).to_string())
         rnd.to_excel(
             f"{be.BACKTEST_OUT_DIR}/随机对照_模型4_TP{int(args.tp)}_SL{int(args.sl)}"
-            f"_持有{args.maxhold}_{tag}.xlsx",
+            f"_持有{args.maxhold}{mf_tag}_{tag}.xlsx",
             index=False,
         )
 
