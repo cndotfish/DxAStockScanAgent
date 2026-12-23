@@ -28,7 +28,7 @@ from stock_patterns import (
     check_model4_daily_signal,
     model4_htf_info,
     MODEL4_PATTERN_NAME,
-    precompute_model12_htf,
+    precompute_model2_htf,
     check_model2_daily_signal,
     model2_htf_info,
     MODEL2_PATTERN_NAME,
@@ -56,7 +56,7 @@ class StockData:
         self.htf_ok = htf["ok"]
         self.htf_pos12 = htf["pos12"]
         self.htf_dd12 = htf["dd12"]
-        htf2 = precompute_model12_htf(df)
+        htf2 = precompute_model2_htf(df)
         self.htf2_ok = htf2["ok"]
         self.htf2_pos = htf2["pos"]
         self.htf2_amp = htf2["amp"]
@@ -321,8 +321,17 @@ def evaluate_entry_tpsl(sd, cutoff, tp_pct, sl_pct, max_hold):
     }
 
 
-def evaluate_entry_model2(sd, cutoff, sl_pct=3.0, tp_pct=7.0, obs_days=3, max_hold=20):
-    """模型二专用出场：信号日 D 尾盘（收盘价）买入，T+1 次日起逐日扫描后续 K 线：
+def evaluate_entry_model2(sd, cutoff, sl_pct=3.0, tp_pct=7.0, obs_days=3, max_hold=20,
+                          entry_mode="close", exit_mode="fixed",
+                          trend_close_gain_pct=4.0, trend_max_hold=40):
+    """模型二专用出场：
+    entry_mode="close"（默认）：信号日 D 尾盘（收盘价）买入；
+    entry_mode="next_open"：信号日次日开盘价买入。
+    exit_mode="fixed"（默认）：原固定三段出场；
+    exit_mode="dual"：双模式出场 —— 首次盘中触及止盈时，若收盘仍 >= MA5 且收盘浮盈
+        达到 trend_close_gain_pct(%)，则不卖出并转入趋势持有模式（收盘跌破 MA5 卖出，
+        最长持有 trend_max_hold 天）；否则按原 +tp_pct% 止盈卖出。
+    固定模式：买入后 T+1 起逐日扫描后续 K 线：
     - 止盈 +tp_pct%（盘中最高触及，跳空高开按开盘价成交）
     - 止损 -sl_pct%（收盘价浮亏触及，收盘价成交）
     - 3天无浮盈（持有 obs_days 个交易日盘中最高价从未超过买入价）→ 第 obs_days 日收盘卖
@@ -330,66 +339,140 @@ def evaluate_entry_model2(sd, cutoff, sl_pct=3.0, tp_pct=7.0, obs_days=3, max_ho
     同一根 K 线止损与止盈都触发时止损优先（保守）；浮盈口径 = 盘中最高价 > 买入价。
     数据不足以走完完整窗口且未触发止损/止盈时返回 None。
     """
-    entry_pos = cutoff
     n = len(sd.df)
-    if cutoff + 1 >= n:          # 尾盘买入，次日才可卖出（T+1），无次日数据则无法评估
-        return None
-    entry_bar = sd.df.iloc[entry_pos]
-    entry_price = float(entry_bar["close"])     # 信号日尾盘（收盘价）买入
+    if entry_mode == "close":
+        entry_pos = cutoff
+        if cutoff + 1 >= n:          # 尾盘买入，次日才可卖出（T+1），无次日数据则无法评估
+            return None
+        entry_bar = sd.df.iloc[entry_pos]
+        entry_price = float(entry_bar["close"])     # 信号日尾盘（收盘价）买入
+        scan_start = cutoff + 1
+    elif entry_mode == "next_open":
+        entry_pos = cutoff + 1
+        if entry_pos + 1 >= n:       # 次日开盘买入，再次日才可卖出（T+1）
+            return None
+        entry_bar = sd.df.iloc[entry_pos]
+        entry_price = float(entry_bar["open"])
+        scan_start = entry_pos + 1
+    else:
+        raise ValueError(f"unknown entry_mode: {entry_mode}")
+
     sl_price = entry_price * (1 - sl_pct / 100.0)
     tp_price = entry_price * (1 + tp_pct / 100.0)
 
-    scan_start = cutoff + 1
-    scan_end = min(cutoff + max_hold, n - 1)
-    win = sd.df.iloc[scan_start : scan_end + 1]
-    highs = win["high"].values.astype(float)
-    opens = win["open"].values.astype(float)
-    closes = win["close"].values.astype(float)
+    if exit_mode == "dual":
+        highs = sd.df["high"].to_numpy(dtype=float)
+        opens = sd.df["open"].to_numpy(dtype=float)
+        closes = sd.df["close"].to_numpy(dtype=float)
+        ma5 = sd.df["MA5"].to_numpy(dtype=float)
+        end = min(entry_pos + trend_max_hold, n - 1)
+        ever_profit = False
+        holding = False
+        exit_type = None
+        exit_pos = None
+        exit_price = None
+        max_profit = 0.0
+        max_profit_pos = entry_pos
+        for p in range(scan_start, end + 1):
+            hi = float(highs[p])
+            op = float(opens[p])
+            cl = float(closes[p])
+            profit_p = hi / entry_price - 1.0
+            if profit_p > max_profit:
+                max_profit = profit_p
+                max_profit_pos = p
+            if hi > entry_price:
+                ever_profit = True
+            if not holding:
+                if cl <= sl_price:
+                    exit_type, exit_pos, exit_price = "止损", p, cl
+                    break
+                if hi >= tp_price:
+                    strong = (
+                        (not np.isnan(ma5[p])) and cl >= ma5[p]
+                        and (cl / entry_price - 1.0) * 100.0 >= trend_close_gain_pct
+                    )
+                    if strong:
+                        holding = True
+                        continue
+                    exit_type, exit_pos, exit_price = "止盈", p, max(op, tp_price)
+                    break
+                if (p - entry_pos) >= obs_days and not ever_profit:
+                    exit_type, exit_pos, exit_price = "时间(3天无浮盈)", p, cl
+                    break
+                if (p - entry_pos) >= max_hold:
+                    exit_type, exit_pos, exit_price = "时间(20天上限)", p, cl
+                    break
+            else:
+                if (not np.isnan(ma5[p])) and cl < ma5[p]:
+                    exit_type, exit_pos, exit_price = "趋势模式破MA5", p, cl
+                    break
+                if (p - entry_pos) >= trend_max_hold:
+                    exit_type, exit_pos, exit_price = f"趋势模式时间{trend_max_hold}天", p, cl
+                    break
+        if exit_type is None:
+            # 窗口结束：趋势持有中按最后收盘价估值；未持有且数据不足则返回 None
+            if holding:
+                exit_type = "趋势持仓中"
+                exit_pos = end
+                exit_price = float(closes[end])
+            elif entry_pos + max_hold >= n:
+                return None
+            else:
+                exit_type = "时间(20天上限)"
+                exit_pos = entry_pos + max_hold
+                exit_price = float(closes[exit_pos])
+    else:
+        scan_end = min(entry_pos + max_hold, n - 1)
+        win = sd.df.iloc[scan_start : scan_end + 1]
+        highs = win["high"].values.astype(float)
+        opens = win["open"].values.astype(float)
+        closes = win["close"].values.astype(float)
 
-    exit_type = None
-    exit_pos = None
-    exit_price = None
-    max_profit = 0.0
-    max_profit_pos = cutoff
-    ever_profit = False
+        exit_type = None
+        exit_pos = None
+        exit_price = None
+        max_profit = 0.0
+        max_profit_pos = entry_pos
+        ever_profit = False
 
-    for j in range(len(win)):    # j=0 → 信号日次日
-        hi = float(highs[j])
-        op = float(opens[j])
-        cl = float(closes[j])
+        for j in range(len(win)):    # j=0 → 买入次日
+            hi = float(highs[j])
+            op = float(opens[j])
+            cl = float(closes[j])
 
-        profit_j = hi / entry_price - 1.0
-        if profit_j > max_profit:
-            max_profit = profit_j
-            max_profit_pos = scan_start + j
+            profit_j = hi / entry_price - 1.0
+            if profit_j > max_profit:
+                max_profit = profit_j
+                max_profit_pos = scan_start + j
 
-        if hi > entry_price:
-            ever_profit = True
+            if hi > entry_price:
+                ever_profit = True
 
-        if cl <= sl_price:          # 止损优先（保守）：收盘浮亏 -sl_pct%
-            exit_type = "止损"
-            exit_pos = scan_start + j
-            exit_price = cl
-            break
+            if cl <= sl_price:          # 止损优先（保守）：收盘浮亏 -sl_pct%
+                exit_type = "止损"
+                exit_pos = scan_start + j
+                exit_price = cl
+                break
 
-        if hi >= tp_price:
-            exit_type = "止盈"
-            exit_pos = scan_start + j
-            exit_price = max(op, tp_price)
-            break
+            if hi >= tp_price:
+                exit_type = "止盈"
+                exit_pos = scan_start + j
+                exit_price = max(op, tp_price)
+                break
 
-        if j >= obs_days - 1 and not ever_profit:
-            exit_type = "时间(3天无浮盈)"
-            exit_pos = scan_start + j
-            exit_price = cl
-            break
+            if j >= obs_days - 1 and not ever_profit:
+                exit_type = "时间(3天无浮盈)"
+                exit_pos = scan_start + j
+                exit_price = cl
+                break
 
-    if exit_type is None:
-        if cutoff + max_hold >= n:   # 数据不足走完完整窗口
-            return None
-        exit_type = "时间(20天上限)"
-        exit_pos = cutoff + max_hold
-        exit_price = float(sd.df["close"].iloc[exit_pos])
+        if exit_type is None:
+            if entry_pos + max_hold >= n:   # 数据不足走完完整窗口
+                return None
+            exit_type = "时间(20天上限)"
+            exit_pos = entry_pos + max_hold
+            exit_price = float(sd.df["close"].iloc[exit_pos])
 
     ret = exit_price / entry_price - 1.0
     return {
@@ -405,7 +488,6 @@ def evaluate_entry_model2(sd, cutoff, sl_pct=3.0, tp_pct=7.0, obs_days=3, max_ho
         "收益": round(ret, 4),
         "出场类型": exit_type,
     }
-
 
 def run_backtest(sds, dates, hold_days_list, model_filter=None, progress=True):
     """逐日扫描全市场，命中信号后按固定持有期记录交易。"""

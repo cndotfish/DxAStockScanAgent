@@ -15,6 +15,9 @@
     python run_backtest_model2.py --start 20250101 --end 20261222
     python run_backtest_model2.py --limit 50               # 仅前50只（冒烟测试）
     python run_backtest_model2.py --sl 5 --tp 15 --obs 3 --maxhold 20 --random 5000
+    python run_backtest_model2.py --min-amp 10 --entry next_open
+    python run_backtest_model2.py --min-amp 10 --market-filter --mf-ma 60 --mf-breadth 0.5
+    python run_backtest_model2.py --min-amp 10 --market-filter --mf-ma 60 --mf-breadth 0.4 --exit-mode dual
 """
 import sys
 
@@ -76,7 +79,8 @@ def summarize_model2(trades):
     return stats, by_type
 
 
-def random_baseline_model2(sds, dates, sl_pct, tp_pct, obs_days, max_hold, n_samples, seed=0):
+def random_baseline_model2(sds, dates, sl_pct, tp_pct, obs_days, max_hold, n_samples, seed=0, entry_mode="close",
+                            exit_mode="fixed", trend_close_gain_pct=4.0, trend_max_hold=40):
     """随机对照：随机 (股票, 日期)，套与信号组相同的模型二出场规则。"""
     rng = np.random.default_rng(seed)
     if not sds:
@@ -91,7 +95,9 @@ def random_baseline_model2(sds, dates, sl_pct, tp_pct, obs_days, max_hold, n_sam
         cutoff = int(np.searchsorted(sd.dates_arr, D, side="right")) - 1
         if cutoff + 1 < 60:
             continue
-        t = be.evaluate_entry_model2(sd, cutoff, sl_pct=sl_pct, tp_pct=tp_pct, obs_days=obs_days, max_hold=max_hold)
+        t = be.evaluate_entry_model2(sd, cutoff, sl_pct=sl_pct, tp_pct=tp_pct, obs_days=obs_days, max_hold=max_hold,
+                                     entry_mode=entry_mode, exit_mode=exit_mode,
+                                     trend_close_gain_pct=trend_close_gain_pct, trend_max_hold=trend_max_hold)
         if t is not None:
             t["模型"] = "随机对照"
             rows.append(t)
@@ -109,7 +115,19 @@ def main():
     parser.add_argument("--limit", type=int, default=None, help="仅扫描前N只（冒烟测试）")
     parser.add_argument("--random", type=int, default=0, help="随机对照样本数")
     parser.add_argument("--seed", type=int, default=0, help="随机种子")
-    parser.add_argument("--min-amp", type=float, default=0.0, help="近3月振幅下限（%%），默认 0 不过滤")
+    parser.add_argument("--min-amp", type=float, default=10.0, help="近3月收盘振幅下限（%%），默认 10；0 表示不过滤")
+    parser.add_argument("--entry", choices=["close", "next_open"], default="close",
+                        help="买入时点：close=信号日尾盘收盘价（默认），next_open=信号次日开盘价")
+    parser.add_argument("--market-filter", action="store_true",
+                        help="启用市场环境过滤（全市场等权指数趋势 + 市场宽度），弱市不开仓")
+    parser.add_argument("--mf-ma", type=int, default=60, help="市场趋势均线周期，默认 60")
+    parser.add_argument("--mf-breadth", type=float, default=0.5, help="市场宽度阈值，默认 0.5")
+    parser.add_argument("--exit-mode", choices=["fixed", "dual"], default="fixed",
+                        help="出场模式：fixed=原 TP7/SL3/obs3/maxhold（默认）；dual=强收盘转MA5趋势持有")
+    parser.add_argument("--trend-close-gain", type=float, default=4.0,
+                        help="dual 模式：首次触及止盈日，收盘浮盈达到该百分比(%%且收盘>=MA5)才转趋势，默认 4")
+    parser.add_argument("--trend-hold", type=int, default=40,
+                        help="dual 模式：趋势持有最长交易日数，默认 40")
     args = parser.parse_args()
 
     symbols = be.list_cached_symbols()
@@ -135,10 +153,34 @@ def main():
     print(f"回测区间: {dates.min().date()} ~ {dates.max().date()}，交易日 {len(dates)} 天")
     print(f"模型: 模型二(model_double_volume)")
     print(f"出场: 止盈 +{args.tp}%(盘中最高) / 止损 -{args.sl}%(收盘价) / {args.obs}天无浮盈 / 最长持有 {args.maxhold} 交易日")
+    print(f"过滤: 近3月振幅>={args.min_amp:g}% / 买入时点={args.entry}")
+    if args.exit_mode == "dual":
+        print(f"出场模式: dual（触及+{args.tp:g}%当日收盘>={args.trend_close_gain:g}%且>=MA5转趋势，"
+              f"收盘跌破MA5卖出，趋势最长{args.trend_hold}天）")
+    else:
+        print("出场模式: fixed")
     print()
 
+    market_allow = None
+    if args.market_filter:
+        # 用完整交易日历计算等权指数/MA/宽度，避免回测起点前 MA 预热缺失
+        reg_calendar = calendar[calendar <= dates.max()]
+        regime = be.build_market_regime(sds, reg_calendar, ma_period=args.mf_ma)
+        date_pos = reg_calendar.get_indexer(dates)
+        market_allow = (
+            (regime["close"][date_pos] > regime["ma"][date_pos])
+            & (regime["breadth"][date_pos] > args.mf_breadth)
+        )
+        print(
+            f"市场过滤(等权指数>MA{args.mf_ma} + 宽度>{args.mf_breadth:.0%}): "
+            f"允许开仓 {int(market_allow.sum())}/{len(dates)} 个交易日"
+        )
+        print()
+
     trades = []
-    for D in tqdm(dates, desc="回测扫描"):
+    for di, D in enumerate(tqdm(dates, desc="回测扫描")):
+        if market_allow is not None and not market_allow[di]:
+            continue
         for sd in sds:
             cutoff = be._cutoff(sd, D)
             if cutoff + 1 < 60:
@@ -147,7 +189,9 @@ def main():
             if not pattern:
                 continue
             t = be.evaluate_entry_model2(
-                sd, cutoff, sl_pct=args.sl, tp_pct=args.tp, obs_days=args.obs, max_hold=args.maxhold
+                sd, cutoff, sl_pct=args.sl, tp_pct=args.tp, obs_days=args.obs, max_hold=args.maxhold,
+                entry_mode=args.entry, exit_mode=args.exit_mode,
+                trend_close_gain_pct=args.trend_close_gain, trend_max_hold=args.trend_hold,
             )
             if t is None:
                 continue
@@ -179,22 +223,28 @@ def main():
     be.ensure_backtest_dir()
     tag = f"{dates.min().strftime('%Y%m%d')}_{dates.max().strftime('%Y%m%d')}"
     amp_tag = f"_amp{args.min_amp:g}" if args.min_amp > 0 else ""
+    mf_tag = "_MF" if args.market_filter else ""
+    entry_tag = "_nextopen" if args.entry == "next_open" else ""
+    exit_tag = "_dual" if args.exit_mode == "dual" else ""
     detail_path = (
         f"{be.BACKTEST_OUT_DIR}/回测明细_模型2_SL{int(args.sl)}_TP{int(args.tp)}"
-        f"_持有{args.maxhold}{amp_tag}_{tag}.xlsx"
+        f"_持有{args.maxhold}{amp_tag}{entry_tag}{exit_tag}{mf_tag}_{tag}.xlsx"
     )
     trades.to_excel(detail_path, index=False)
     print(f"\n明细已保存: {detail_path}")
 
     if args.random > 0:
+        random_dates = dates[market_allow] if market_allow is not None else dates
         rnd = random_baseline_model2(
-            sds, dates, args.sl, args.tp, args.obs, args.maxhold, args.random, seed=args.seed
+            sds, random_dates, args.sl, args.tp, args.obs, args.maxhold, args.random, seed=args.seed,
+            entry_mode=args.entry, exit_mode=args.exit_mode,
+            trend_close_gain_pct=args.trend_close_gain, trend_max_hold=args.trend_hold,
         )
         rstats, _ = summarize_model2(rnd)
         print_summary(f"随机对照 (N={len(rnd)})", rstats)
         rnd.to_excel(
             f"{be.BACKTEST_OUT_DIR}/随机对照_模型2_SL{int(args.sl)}_TP{int(args.tp)}"
-            f"_持有{args.maxhold}_{tag}.xlsx",
+            f"_持有{args.maxhold}{amp_tag}{entry_tag}{exit_tag}{mf_tag}_{tag}.xlsx",
             index=False,
         )
 
